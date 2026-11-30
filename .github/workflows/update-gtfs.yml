@@ -1,0 +1,71 @@
+name: Update GTFS Feeds
+
+on:
+  schedule:
+    - cron: "0 6,18 * * *"
+  push:
+    paths:
+      - "fetch_gtfs.py"
+      - "netex_to_gtfs.py"
+      - "gtfs_validator.py"
+      - ".github/workflows/update-gtfs.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: "gtfs-release"
+  cancel-in-progress: false
+
+jobs:
+  build-and-release:
+    runs-on: ubuntu-latest
+    env:
+      RELEASE_TAG: gtfs-latest
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - name: Run GTFS aggregator unit tests
+        run: python3 -m unittest discover -s . -p "test_*.py"
+
+      - name: Download previous GTFS manifest (if any)
+        run: |
+          mkdir -p prev
+          gh release download "$RELEASE_TAG" -p manifest.json -D prev || true
+
+      - name: Fetch, convert, and validate GTFS feeds
+        run: |
+          ARGS=(--output-dir dist --release-base-url "https://github.com/${{ github.repository }}/releases/download/$RELEASE_TAG")
+          if [ -f prev/manifest.json ]; then
+            ARGS+=(--previous-manifest prev/manifest.json)
+          fi
+          python3 fetch_gtfs.py "${ARGS[@]}"
+
+      - name: Ensure gtfs-latest release exists
+        run: |
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" \
+              --title "GTFS pré-processados (automático)" \
+              --notes "Feeds GTFS validados e convertidos automaticamente a partir das fontes oficiais."
+          fi
+
+      - name: Upload changed operator ZIPs first
+        run: |
+          shopt -s nullglob
+          ZIPS=(dist/*.zip)
+          if [ ${#ZIPS[@]} -gt 0 ]; then
+            gh release upload "$RELEASE_TAG" "${ZIPS[@]}" --clobber
+          else
+            echo "No operator GTFS table changes detected."
+          fi
+
+      - name: Upload updated manifest.json last
+        run: gh release upload "$RELEASE_TAG" dist/manifest.json --clobber
