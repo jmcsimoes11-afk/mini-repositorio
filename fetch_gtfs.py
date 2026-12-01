@@ -325,6 +325,9 @@ def build_gtfs_release(
         "checkedAt": now_iso,
         "operators": operators_out,
     }
+    prev_prebuilt = (previous_manifest or {}).get("prebuilt")
+    if not changed_zips and isinstance(prev_prebuilt, dict) and prev_prebuilt:
+        manifest["prebuilt"] = prev_prebuilt
     manifest_path = output_dir / "manifest.json"
     manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return manifest, changed_zips

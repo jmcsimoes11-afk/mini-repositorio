@@ -134,6 +134,73 @@ class FetchGtfsTest(unittest.TestCase):
             self.assertIn("sit", manifest["operators"])
             self.assertNotIn("smtuc", manifest["operators"])
 
+    def test_prebuilt_metadata_preserved_only_when_unchanged(self):
+        now = dt.datetime(2026, 11, 30, 6, 0, tzinfo=dt.timezone.utc)
+        sit_zip = _build_zip(_valid_gtfs_tables("20261101", "20261231", "SIT1"))
+        smtuc_zip = _build_zip(_valid_gtfs_tables("20261101", "20261231", "SMTUC1"))
+        smtuc_api = json.dumps({
+            "resources": [
+                {
+                    "format": "zip",
+                    "last_modified": "2026-11-29T10:00:00Z",
+                    "url": "https://dados.gov.pt/s/smtuc-nov.zip",
+                }
+            ]
+        }).encode("utf-8")
+        mm_netex_zip = _build_zip({"netex.xml": SAMPLE_NETEX_XML})
+
+        def fake_http(url: str, max_bytes: int):
+            if url == fetch_gtfs.SIT_DIRECT_URL:
+                return sit_zip, {}
+            if url == fetch_gtfs.SMTUC_DATASET_API_URL:
+                return smtuc_api, {}
+            if url == "https://dados.gov.pt/s/smtuc-nov.zip":
+                return smtuc_zip, {}
+            if url == fetch_gtfs.MM_AGIT_NETEX_URL:
+                return mm_netex_zip, {}
+            raise RuntimeError(f"404 {url}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out1 = root / "run1"
+            manifest1, _ = fetch_gtfs.build_gtfs_release(output_dir=out1, now=now, http_get=fake_http)
+            manifest1["prebuilt"] = {
+                "v7_7": {
+                    "datasetFingerprint": "a" * 64,
+                    "roomSchemaVersion": 7,
+                    "snapshotFormatVersion": 7,
+                    "snapshotUrl": "https://example.test/snapshot-v7_7.bin",
+                    "snapshotSha256": "b" * 64,
+                }
+            }
+
+            out2 = root / "run2"
+            manifest2, changed2 = fetch_gtfs.build_gtfs_release(
+                output_dir=out2,
+                now=now + dt.timedelta(hours=12),
+                previous_manifest=manifest1,
+                http_get=fake_http,
+            )
+            self.assertEqual(changed2, [])
+            self.assertEqual(manifest2["prebuilt"], manifest1["prebuilt"])
+
+            sit_zip_changed = _build_zip(_valid_gtfs_tables("20261101", "20261231", "SIT2"))
+
+            def fake_http_changed(url: str, max_bytes: int):
+                if url == fetch_gtfs.SIT_DIRECT_URL:
+                    return sit_zip_changed, {}
+                return fake_http(url, max_bytes)
+
+            out3 = root / "run3"
+            manifest3, changed3 = fetch_gtfs.build_gtfs_release(
+                output_dir=out3,
+                now=now + dt.timedelta(hours=24),
+                previous_manifest=manifest2,
+                http_get=fake_http_changed,
+            )
+            self.assertEqual([p.name for p in changed3], ["sit.zip"])
+            self.assertNotIn("prebuilt", manifest3)
+
 
 if __name__ == "__main__":
     unittest.main()

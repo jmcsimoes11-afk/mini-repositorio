@@ -42,12 +42,20 @@ jobs:
           gh release download "$RELEASE_TAG" -p manifest.json -D prev || true
 
       - name: Fetch, convert, and validate GTFS feeds
+        id: fetch
         run: |
           ARGS=(--output-dir dist --release-base-url "https://github.com/${{ github.repository }}/releases/download/$RELEASE_TAG")
           if [ -f prev/manifest.json ]; then
             ARGS+=(--previous-manifest prev/manifest.json)
           fi
           python3 fetch_gtfs.py "${ARGS[@]}"
+          shopt -s nullglob
+          ZIPS=(dist/*.zip)
+          if [ ${#ZIPS[@]} -gt 0 ]; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Ensure gtfs-latest release exists
         run: |
@@ -58,14 +66,26 @@ jobs:
           fi
 
       - name: Upload changed operator ZIPs first
+        if: steps.fetch.outputs.changed == 'true'
         run: |
           shopt -s nullglob
           ZIPS=(dist/*.zip)
-          if [ ${#ZIPS[@]} -gt 0 ]; then
-            gh release upload "$RELEASE_TAG" "${ZIPS[@]}" --clobber
-          else
-            echo "No operator GTFS table changes detected."
-          fi
+          gh release upload "$RELEASE_TAG" "${ZIPS[@]}" --clobber
 
       - name: Upload updated manifest.json last
         run: gh release upload "$RELEASE_TAG" dist/manifest.json --clobber
+
+      - name: Trigger private snapshot build when GTFS changed
+        if: steps.fetch.outputs.changed == 'true'
+        env:
+          PRIVATE_REPO_DISPATCH_TOKEN: ${{ secrets.PRIVATE_REPO_DISPATCH_TOKEN }}
+        run: |
+          if [ -z "$PRIVATE_REPO_DISPATCH_TOKEN" ]; then
+            echo "PRIVATE_REPO_DISPATCH_TOKEN not set; private cron will sync on schedule."
+            exit 0
+          fi
+          curl --fail --silent --show-error -X POST \
+            -H "Accept: application/vnd.github+json" \
+            -H "Authorization: Bearer $PRIVATE_REPO_DISPATCH_TOKEN" \
+            "https://api.github.com/repos/jmcsimoes11-afk/Mobilidade-Coimbra/dispatches" \
+            -d '{"event_type":"gtfs-updated"}'
