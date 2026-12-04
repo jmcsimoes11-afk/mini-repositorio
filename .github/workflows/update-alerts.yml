@@ -2,7 +2,7 @@ name: Update Service Alerts
 
 on:
   schedule:
-    - cron: "0 */2 * * *"
+    - cron: "17 * * * *"
   push:
     paths:
       - "schedule_releases.json"
