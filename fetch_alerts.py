@@ -15,6 +15,7 @@ from typing import Iterable
 from urllib.parse import urlparse
 import urllib.error
 import urllib.request
+from zoneinfo import ZoneInfo
 
 ALLOWED_DOMAINS = frozenset({
     "smtuc.pt",
@@ -26,6 +27,22 @@ ALLOWED_DOMAINS = frozenset({
 })
 
 DEFAULT_FALLBACK_URL = "https://jmcsimoes11-afk.github.io/mini-repositorio/avisos.json"
+SIT_DETOURS_API_URL = "https://desvios.itbusway.eu/api?operador=2"
+SIT_WP_POST_CONTENT_URL_TEMPLATE = (
+    "https://sit-regiaodecoimbra.pt/wp-json/wp/v2/posts/{post_id}?_fields=id,content"
+)
+SIT_SHORTLINK_URL_TEMPLATE = "https://sit-regiaodecoimbra.pt/?p={post_id}"
+SIT_PUBLIC_DETOUR_URL_TEMPLATE = "https://desvios.itbusway.eu/p/{slug}"
+LISBON_TZ = ZoneInfo("Europe/Lisbon")
+MAX_DETOURS_API_BYTES = 2 * 1024 * 1024
+MAX_DETOUR_HTML_BYTES = 4 * 1024 * 1024
+MAX_UNMATCHED_SIT_DETOUR_CHECKS = 10
+
+_PUBLIC_DETOUR_SLUG_RE = re.compile(
+    r"https://desvios\.itbusway\.eu/p/(desvio_[A-Za-z0-9_-]+)"
+)
+_DATE_PAYLOAD_RE = re.compile(r"window\.GTFS_DESVIO_DATE_PAYLOAD\s*=\s*\{")
+_SNAPSHOT_META_RE = re.compile(r'"meta"\s*:\s*\{')
 
 SOURCES = (
     (
@@ -178,6 +195,172 @@ def is_avisos_url(url: str) -> bool:
     return "/avisos/" in path
 
 
+def is_sit_detour_notice_url(url: str) -> bool:
+    if not url:
+        return False
+    parsed = urlparse(url.strip())
+    host = (parsed.hostname or "").lower()
+    if host not in ("sit-regiaodecoimbra.pt", "www.sit-regiaodecoimbra.pt"):
+        return False
+    return "/avisos/desvio/" in (parsed.path or "").lower()
+
+
+def normalize_url_key(url: str | None) -> str | None:
+    if not url:
+        return None
+    parsed = urlparse(url.strip())
+    scheme = (parsed.scheme or "").lower()
+    host = (parsed.hostname or "").lower()
+    if scheme not in ("http", "https") or not host:
+        return None
+    if host.startswith("www."):
+        host = host[4:]
+    path = (parsed.path or "/").rstrip("/") or "/"
+    return f"{scheme}://{host}{path}"
+
+
+def _parse_optional_bool(value: object) -> bool | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return int(value) != 0
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in ("1", "true", "yes"):
+            return True
+        if norm in ("0", "false", "no"):
+            return False
+    return None
+
+
+def parse_lisbon_timestamp(
+    raw: object,
+    *,
+    end_of_day_if_date_only: bool = False,
+) -> dt.datetime | None:
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", text):
+        try:
+            day = dt.date.fromisoformat(text)
+        except ValueError:
+            return None
+        clock = dt.time(23, 59, 59) if end_of_day_if_date_only else dt.time(0, 0, 0)
+        return dt.datetime.combine(day, clock, tzinfo=LISBON_TZ).astimezone(dt.timezone.utc)
+    iso = text[:-1] + "+00:00" if text.endswith("Z") else text
+    try:
+        parsed = dt.datetime.fromisoformat(iso)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=LISBON_TZ)
+    return parsed.astimezone(dt.timezone.utc)
+
+
+def extract_public_detour_slug(text: str | None) -> str | None:
+    if not text:
+        return None
+    match = _PUBLIC_DETOUR_SLUG_RE.search(text)
+    return match.group(1) if match else None
+
+
+def _decode_json_object_at(text: str, start_brace_index: int) -> dict | None:
+    decoder = json.JSONDecoder()
+    try:
+        obj, _ = decoder.raw_decode(text, start_brace_index)
+    except (ValueError, json.JSONDecodeError):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def parse_public_detour_metadata(html_text: str) -> dict | None:
+    if not html_text:
+        return None
+    meta: dict | None = None
+    for match in _SNAPSHOT_META_RE.finditer(html_text):
+        brace_index = match.end() - 1
+        candidate = _decode_json_object_at(html_text, brace_index)
+        if candidate and (
+            "estado" in candidate
+            or "data_inicio" in candidate
+            or "id_desvio" in candidate
+        ):
+            meta = dict(candidate)
+            break
+
+    date_payload: dict | None = None
+    payload_match = _DATE_PAYLOAD_RE.search(html_text)
+    if payload_match:
+        date_payload = _decode_json_object_at(html_text, payload_match.end() - 1)
+
+    if meta is None and date_payload is None:
+        return None
+
+    merged = dict(meta or {})
+    if date_payload:
+        for key in (
+            "fim_tipo",
+            "fim_motivo",
+            "fim_indeterminado",
+            "data_inicio",
+            "data_fim",
+            "date_blocks_json",
+            "horario_inicio",
+            "horario_fim",
+            "so_dias_uteis",
+        ):
+            if merged.get(key) in (None, "") and key in date_payload:
+                merged[key] = date_payload[key]
+    return merged
+
+
+def is_upcoming_detour(meta: dict | None, now: dt.datetime) -> bool:
+    if not isinstance(meta, dict):
+        return False
+    estado = str(meta.get("estado") or "").strip().lower()
+    if estado != "active":
+        return False
+    if _parse_optional_bool(meta.get("share_enabled")) is False:
+        return False
+
+    current = now.astimezone(dt.timezone.utc)
+    raw_blocks = meta.get("date_blocks_json")
+    blocks: list[dict] = []
+    if isinstance(raw_blocks, str) and raw_blocks.strip():
+        try:
+            decoded = json.loads(raw_blocks)
+            if isinstance(decoded, list):
+                blocks = [b for b in decoded if isinstance(b, dict)]
+        except (ValueError, json.JSONDecodeError):
+            blocks = []
+    elif isinstance(raw_blocks, list):
+        blocks = [b for b in raw_blocks if isinstance(b, dict)]
+
+    if blocks:
+        for block in blocks:
+            block_start = parse_lisbon_timestamp(block.get("inicio"), end_of_day_if_date_only=False)
+            block_end = parse_lisbon_timestamp(block.get("fim"), end_of_day_if_date_only=True)
+            if block_start is not None and block_start > current:
+                if block_end is None or block_end > current:
+                    return True
+        return False
+
+    starts_at = parse_lisbon_timestamp(meta.get("data_inicio"), end_of_day_if_date_only=False)
+    ends_at = parse_lisbon_timestamp(meta.get("data_fim"), end_of_day_if_date_only=True)
+    is_indeterminate = (
+        _parse_optional_bool(meta.get("fim_indeterminado")) is True
+        or str(meta.get("fim_tipo") or "").strip().lower() == "ate_conclusao"
+    )
+    if starts_at is not None and starts_at > current:
+        return is_indeterminate or ends_at is None or ends_at > current
+    return False
+
+
 def parse_wp_posts(
     operator: str,
     posts: Iterable[dict],
@@ -225,7 +408,13 @@ def parse_wp_posts(
     return alerts
 
 
-def fetch_json_object(url: str, timeout: int = FETCH_TIMEOUT_SECONDS, retries: int = FETCH_RETRIES) -> object:
+def fetch_text(
+    url: str,
+    timeout: int = FETCH_TIMEOUT_SECONDS,
+    retries: int = FETCH_RETRIES,
+    max_bytes: int = 512 * 1024,
+    accept: str = "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+) -> str:
     last_exc: Exception | None = None
     for attempt in range(1, max(1, retries) + 1):
         try:
@@ -233,12 +422,36 @@ def fetch_json_object(url: str, timeout: int = FETCH_TIMEOUT_SECONDS, retries: i
                 url,
                 headers={
                     "User-Agent": USER_AGENT,
-                    "Accept": "application/json",
+                    "Accept": accept,
                     "Accept-Language": "pt-PT,pt;q=0.9",
                 },
             )
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                raw = resp.read(512 * 1024).decode("utf-8", errors="replace")
+                return resp.read(max_bytes).decode("utf-8", errors="replace")
+        except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+            last_exc = exc
+            if attempt < retries:
+                time.sleep(attempt * 2)
+    assert last_exc is not None
+    raise last_exc
+
+
+def fetch_json_object(
+    url: str,
+    timeout: int = FETCH_TIMEOUT_SECONDS,
+    retries: int = FETCH_RETRIES,
+    max_bytes: int = 512 * 1024,
+) -> object:
+    last_exc: Exception | None = None
+    for attempt in range(1, max(1, retries) + 1):
+        try:
+            raw = fetch_text(
+                url,
+                timeout=timeout,
+                retries=1,
+                max_bytes=max_bytes,
+                accept="application/json",
+            )
             return json.loads(raw)
         except (urllib.error.URLError, TimeoutError, ValueError, json.JSONDecodeError) as exc:
             last_exc = exc
@@ -246,6 +459,125 @@ def fetch_json_object(url: str, timeout: int = FETCH_TIMEOUT_SECONDS, retries: i
                 time.sleep(attempt * 2)
     assert last_exc is not None
     raise last_exc
+
+
+def fetch_active_sit_detours_index(
+    api_url: str = SIT_DETOURS_API_URL,
+) -> tuple[set[str], set[str]] | None:
+    try:
+        data = fetch_json_object(api_url, timeout=15, retries=2, max_bytes=MAX_DETOURS_API_BYTES)
+    except Exception as exc:
+        print(f"[warn] Could not fetch SIT detours API {api_url}: {exc}", file=sys.stderr)
+        return None
+    if not isinstance(data, dict) or data.get("ok") is not True or not isinstance(data.get("desvios"), list):
+        return None
+    active_urls: set[str] = set()
+    active_slugs: set[str] = set()
+    for detour in data["desvios"]:
+        if not isinstance(detour, dict):
+            continue
+        state = str(detour.get("estado") or "active").strip().lower()
+        if state and state != "active":
+            continue
+        if _parse_optional_bool(detour.get("share_enabled")) is False:
+            continue
+        for field in ("link_consulta", "link_consulta_padrao"):
+            raw_link = detour.get(field)
+            if isinstance(raw_link, str):
+                norm = normalize_url_key(raw_link)
+                if norm:
+                    active_urls.add(norm)
+                slug = extract_public_detour_slug(raw_link)
+                if slug:
+                    active_slugs.add(slug)
+    return active_urls, active_slugs
+
+
+def _extract_sit_post_id(alert_id: str) -> int | None:
+    if not alert_id.startswith("sit-"):
+        return None
+    raw = alert_id[4:]
+    return int(raw) if raw.isdigit() else None
+
+
+def promote_upcoming_sit_detours(
+    alerts: list[dict],
+    now: dt.datetime,
+    detours_api_url: str | None = SIT_DETOURS_API_URL,
+) -> list[dict]:
+    if not alerts or not detours_api_url:
+        return alerts
+    has_sit_detour_candidates = any(
+        a.get("operator") == "SIT"
+        and a.get("category") not in ("STRIKE", "SCHEDULE")
+        and is_sit_detour_notice_url(str(a.get("url") or ""))
+        for a in alerts
+    )
+    if not has_sit_detour_candidates:
+        return alerts
+
+    active_index = fetch_active_sit_detours_index(detours_api_url)
+    if active_index is None:
+        return alerts
+    active_urls, active_slugs = active_index
+
+    checked = 0
+    for alert in alerts:
+        if checked >= MAX_UNMATCHED_SIT_DETOUR_CHECKS:
+            break
+        if alert.get("operator") != "SIT":
+            continue
+        if alert.get("category") in ("STRIKE", "SCHEDULE"):
+            continue
+        url = str(alert.get("url") or "")
+        if not is_sit_detour_notice_url(url):
+            continue
+        norm_url = normalize_url_key(url)
+        if norm_url and norm_url in active_urls:
+            continue
+        post_id = _extract_sit_post_id(str(alert.get("id") or ""))
+        if post_id is None:
+            continue
+
+        checked += 1
+        try:
+            post_data = fetch_json_object(
+                SIT_WP_POST_CONTENT_URL_TEMPLATE.format(post_id=post_id),
+                timeout=15,
+                retries=2,
+            )
+        except Exception as exc:
+            print(f"[warn] Could not fetch SIT post {post_id} content: {exc}", file=sys.stderr)
+            continue
+        if not isinstance(post_data, dict):
+            continue
+        content_html = str((post_data.get("content") or {}).get("rendered") or "")
+        slug = extract_public_detour_slug(content_html)
+        if not slug or slug in active_slugs:
+            continue
+
+        public_detour_url = SIT_PUBLIC_DETOUR_URL_TEMPLATE.format(slug=slug)
+        try:
+            detour_html = fetch_text(
+                public_detour_url,
+                timeout=20,
+                retries=2,
+                max_bytes=MAX_DETOUR_HTML_BYTES,
+            )
+        except Exception as exc:
+            print(f"[warn] Could not fetch SIT detour page {public_detour_url}: {exc}", file=sys.stderr)
+            continue
+
+        meta = parse_public_detour_metadata(detour_html)
+        if is_upcoming_detour(meta, now):
+            shortlink = validate_official_url(SIT_SHORTLINK_URL_TEMPLATE.format(post_id=post_id))
+            if shortlink:
+                alert["url"] = shortlink
+                print(
+                    f"[info] Promoted upcoming SIT detour sit-{post_id} ({slug}) via shortlink",
+                    file=sys.stderr,
+                )
+    return alerts
 
 
 def fetch_json(url: str, timeout: int = FETCH_TIMEOUT_SECONDS, retries: int = FETCH_RETRIES) -> list[dict]:
@@ -281,6 +613,7 @@ def build_feed(
     now: dt.datetime | None = None,
     max_age_days: int | None = None,
     fallback_url: str | None = DEFAULT_FALLBACK_URL,
+    detours_api_url: str | None = SIT_DETOURS_API_URL,
 ) -> dict:
     current = (now or dt.datetime.now(dt.timezone.utc)).astimezone(dt.timezone.utc)
     collected: list[dict] = []
@@ -291,13 +624,20 @@ def build_feed(
         effective_days = max_age_days if max_age_days is not None else default_days
         try:
             posts = fetch_json(url)
-            for item in parse_wp_posts(
+            parsed_items = parse_wp_posts(
                 operator,
                 posts,
                 current,
                 max_age_days=effective_days,
                 prefer_avisos_path=prefer_avisos_path,
-            ):
+            )
+            if operator == "SIT":
+                parsed_items = promote_upcoming_sit_detours(
+                    parsed_items,
+                    current,
+                    detours_api_url=detours_api_url,
+                )
+            for item in parsed_items:
                 if item["id"] not in seen_ids:
                     seen_ids.add(item["id"])
                     collected.append(item)

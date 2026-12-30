@@ -121,6 +121,145 @@ class FetchAlertsTest(unittest.TestCase):
         fallback = fetch_alerts.parse_wp_posts("SIT", only_noticias, now, max_age_days=45, prefer_avisos_path=True)
         self.assertEqual([a["id"] for a in fallback], ["sit-2319"])
 
+    def test_parse_public_detour_metadata_and_upcoming_blocks(self):
+        html_doc = (
+            '<script>window.GTFS_DESVIO_SNAPSHOT = {"drawings":{},"meta":{'
+            '"id_desvio":75,"estado":"active","data_inicio":"2026-12-30 20:00:00",'
+            '"data_fim":"2026-12-31 23:59:59","fim_indeterminado":0,"fim_tipo":"blocos",'
+            '"date_blocks_json":"[{\\"inicio\\":\\"2026-12-30 20:00\\",\\"fim\\":\\"2026-12-30\\",\\"dia_completo\\":false},'
+            '{\\"inicio\\":\\"2026-12-31 19:00\\",\\"fim\\":\\"2026-12-31\\",\\"dia_completo\\":false}]"}};</script>'
+        )
+        meta = fetch_alerts.parse_public_detour_metadata(html_doc)
+        self.assertIsNotNone(meta)
+        assert meta is not None
+        self.assertEqual(meta["id_desvio"], 75)
+
+        # Before block 1 (30 Dec 16:00 UTC) -> upcoming
+        self.assertTrue(
+            fetch_alerts.is_upcoming_detour(meta, dt.datetime(2026, 12, 30, 16, 0, tzinfo=dt.timezone.utc))
+        )
+        # Between block 1 and block 2 (31 Dec 10:00 UTC) -> block 2 is still upcoming
+        self.assertTrue(
+            fetch_alerts.is_upcoming_detour(meta, dt.datetime(2026, 12, 31, 10, 0, tzinfo=dt.timezone.utc))
+        )
+        # After block 2 ended (1 Jan 00:05 UTC) -> expired
+        self.assertFalse(
+            fetch_alerts.is_upcoming_detour(meta, dt.datetime(2027, 1, 1, 0, 5, tzinfo=dt.timezone.utc))
+        )
+
+    def test_is_upcoming_detour_single_window_and_inactive_states(self):
+        now = dt.datetime(2026, 12, 30, 16, 0, tzinfo=dt.timezone.utc)
+        future_meta = {
+            "estado": "active",
+            "data_inicio": "2026-12-31 08:00:00",
+            "data_fim": None,
+            "fim_indeterminado": 1,
+            "fim_tipo": "ate_conclusao",
+        }
+        self.assertTrue(fetch_alerts.is_upcoming_detour(future_meta, now))
+        self.assertFalse(fetch_alerts.is_upcoming_detour({**future_meta, "estado": "draft"}, now))
+        self.assertFalse(fetch_alerts.is_upcoming_detour({**future_meta, "share_enabled": 0}, now))
+
+        expired_meta = {
+            "estado": "active",
+            "data_inicio": "2026-12-03 08:00:00",
+            "data_fim": "2026-12-03 18:00:00",
+            "fim_indeterminado": 0,
+            "fim_tipo": "data_fim",
+        }
+        self.assertFalse(fetch_alerts.is_upcoming_detour(expired_meta, now))
+
+    def test_promote_upcoming_sit_detours_rewrites_only_unmatched_future_detours(self):
+        now = dt.datetime(2026, 12, 30, 16, 0, tzinfo=dt.timezone.utc)
+        alerts = [
+            {
+                "id": "sit-2835",
+                "operator": "SIT",
+                "category": "DISRUPTION",
+                "title": "DESVIO: 30 e 31/Dezembro – Mosteiro Santa Clara (Coimbra)",
+                "summary": "Nos dias 30 e 31 de dezembro...",
+                "url": "https://sit-regiaodecoimbra.pt/avisos/desvio/2026/desvio-30-e-31-dezembro-mosteiro-santa-clara-coimbra/",
+                "publishedAt": "2026-12-30T15:02:59Z",
+                "affectedLines": ["101", "102"],
+                "active": True,
+            },
+            {
+                "id": "sit-2820",
+                "operator": "SIT",
+                "category": "DISRUPTION",
+                "title": "DESVIO L217: Miranda Corvo",
+                "summary": "Em vigor",
+                "url": "https://sit-regiaodecoimbra.pt/avisos/desvio/2026/desvio-miranda-corvo/",
+                "publishedAt": "2026-12-15T16:13:47Z",
+                "affectedLines": ["217"],
+                "active": True,
+            },
+            {
+                "id": "sit-2774",
+                "operator": "SIT",
+                "category": "DISRUPTION",
+                "title": "DESVIO L267: 3/Dezembro",
+                "summary": "Já terminado",
+                "url": "https://sit-regiaodecoimbra.pt/avisos/desvio/2026/desvio-l267-antigo/",
+                "publishedAt": "2026-12-02T10:00:00Z",
+                "affectedLines": ["267"],
+                "active": True,
+            },
+        ]
+
+        detours_api_payload = {
+            "ok": True,
+            "desvios": [
+                {
+                    "id_desvio": 74,
+                    "estado": "active",
+                    "link_consulta": "https://sit-regiaodecoimbra.pt/avisos/desvio/2026/desvio-miranda-corvo/",
+                    "link_consulta_padrao": "https://desvios.itbusway.eu/p/desvio_active74",
+                }
+            ],
+        }
+
+        def fake_fetch_json_object(url, **_kwargs):
+            if "desvios.itbusway.eu/api" in url:
+                return detours_api_payload
+            if "/posts/2835?" in url:
+                return {
+                    "id": 2835,
+                    "content": {
+                        "rendered": '<iframe src="https://desvios.itbusway.eu/p/desvio_future75/mapa"></iframe>'
+                    },
+                }
+            if "/posts/2774?" in url:
+                return {
+                    "id": 2774,
+                    "content": {
+                        "rendered": '<iframe src="https://desvios.itbusway.eu/p/desvio_expired60/mapa"></iframe>'
+                    },
+                }
+            raise AssertionError(f"Unexpected JSON URL: {url}")
+
+        def fake_fetch_text(url, **_kwargs):
+            if "desvio_future75" in url:
+                return '{"meta":{"id_desvio":75,"estado":"active","data_inicio":"2026-12-30 20:00:00","data_fim":"2026-12-31 23:59:59"}}'
+            if "desvio_expired60" in url:
+                return '{"meta":{"id_desvio":60,"estado":"active","data_inicio":"2026-12-03 08:00:00","data_fim":"2026-12-03 18:00:00"}}'
+            raise AssertionError(f"Unexpected HTML URL: {url}")
+
+        with patch.object(fetch_alerts, "fetch_json_object", side_effect=fake_fetch_json_object), patch.object(
+            fetch_alerts, "fetch_text", side_effect=fake_fetch_text
+        ):
+            result = fetch_alerts.promote_upcoming_sit_detours(alerts, now)
+
+        self.assertEqual(result[0]["url"], "https://sit-regiaodecoimbra.pt/?p=2835")
+        self.assertEqual(
+            result[1]["url"],
+            "https://sit-regiaodecoimbra.pt/avisos/desvio/2026/desvio-miranda-corvo/",
+        )
+        self.assertEqual(
+            result[2]["url"],
+            "https://sit-regiaodecoimbra.pt/avisos/desvio/2026/desvio-l267-antigo/",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
