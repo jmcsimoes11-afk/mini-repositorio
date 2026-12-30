@@ -382,16 +382,9 @@ def _collides_with_active_detour(
     return False
 
 
-def is_upcoming_detour(meta: dict | None, now: dt.datetime) -> bool:
+def parse_schedule_blocks(meta: dict | None) -> list[tuple[dt.datetime, dt.datetime | None]]:
     if not isinstance(meta, dict):
-        return False
-    estado = str(meta.get("estado") or "").strip().lower()
-    if estado != "active":
-        return False
-    if _parse_optional_bool(meta.get("share_enabled")) is False:
-        return False
-
-    current = now.astimezone(dt.timezone.utc)
+        return []
     raw_blocks = meta.get("date_blocks_json")
     blocks: list[dict] = []
     if isinstance(raw_blocks, str) and raw_blocks.strip():
@@ -404,13 +397,72 @@ def is_upcoming_detour(meta: dict | None, now: dt.datetime) -> bool:
     elif isinstance(raw_blocks, list):
         blocks = [b for b in raw_blocks if isinstance(b, dict)]
 
+    parsed_blocks: list[tuple[dt.datetime, dt.datetime | None]] = []
+    for block in blocks:
+        block_start = parse_lisbon_timestamp(block.get("inicio"), end_of_day_if_date_only=False)
+        block_end = parse_lisbon_timestamp(block.get("fim"), end_of_day_if_date_only=True)
+        if block_start is not None:
+            parsed_blocks.append((block_start, block_end))
+    parsed_blocks.sort(key=lambda pair: pair[0])
+    return parsed_blocks
+
+
+def extract_upcoming_detour_metadata(meta: dict | None, slug: str) -> dict:
+    if not isinstance(meta, dict):
+        return {"status": "UPCOMING", "detourSlug": slug}
+    result: dict = {"status": "UPCOMING", "detourSlug": slug}
+    raw_id = meta.get("id_desvio")
+    if isinstance(raw_id, int) and raw_id > 0:
+        result["detourId"] = raw_id
+    elif isinstance(raw_id, str) and raw_id.strip().isdigit() and int(raw_id.strip()) > 0:
+        result["detourId"] = int(raw_id.strip())
+
+    blocks = parse_schedule_blocks(meta)
     if blocks:
-        for block in blocks:
-            block_start = parse_lisbon_timestamp(block.get("inicio"), end_of_day_if_date_only=False)
-            block_end = parse_lisbon_timestamp(block.get("fim"), end_of_day_if_date_only=True)
-            if block_start is not None and block_start > current:
-                if block_end is None or block_end > current:
-                    return True
+        serialized_blocks: list[dict] = []
+        for start_ts, end_ts in blocks:
+            entry = {"startsAt": start_ts.strftime("%Y-%m-%dT%H:%M:%SZ")}
+            if end_ts is not None:
+                entry["endsAt"] = end_ts.strftime("%Y-%m-%dT%H:%M:%SZ")
+            serialized_blocks.append(entry)
+        result["scheduleBlocks"] = serialized_blocks
+
+    starts_at = parse_lisbon_timestamp(meta.get("data_inicio"), end_of_day_if_date_only=False)
+    if starts_at is None and blocks:
+        starts_at = blocks[0][0]
+    if starts_at is not None:
+        result["startsAt"] = starts_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    is_indeterminate = (
+        _parse_optional_bool(meta.get("fim_indeterminado")) is True
+        or str(meta.get("fim_tipo") or "").strip().lower() == "ate_conclusao"
+    )
+    if not is_indeterminate:
+        ends_at = parse_lisbon_timestamp(meta.get("data_fim"), end_of_day_if_date_only=True)
+        if ends_at is None and blocks:
+            block_ends = [end_ts for _, end_ts in blocks if end_ts is not None]
+            if block_ends:
+                ends_at = max(block_ends)
+        if ends_at is not None:
+            result["endsAt"] = ends_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+    return result
+
+
+def is_upcoming_detour(meta: dict | None, now: dt.datetime) -> bool:
+    if not isinstance(meta, dict):
+        return False
+    estado = str(meta.get("estado") or "").strip().lower()
+    if estado != "active":
+        return False
+    if _parse_optional_bool(meta.get("share_enabled")) is False:
+        return False
+
+    current = now.astimezone(dt.timezone.utc)
+    blocks = parse_schedule_blocks(meta)
+    if blocks:
+        for block_start, block_end in blocks:
+            if block_start > current and (block_end is None or block_end > current):
+                return True
         return False
 
     starts_at = parse_lisbon_timestamp(meta.get("data_inicio"), end_of_day_if_date_only=False)
@@ -652,6 +704,7 @@ def promote_upcoming_sit_detours(
             shortlink = validate_official_url(SIT_SHORTLINK_URL_TEMPLATE.format(post_id=post_id))
             if shortlink:
                 alert["url"] = shortlink
+                alert.update(extract_upcoming_detour_metadata(meta, slug))
                 structured_summary = build_upcoming_detour_summary(
                     meta,
                     str(alert.get("summary") or ""),

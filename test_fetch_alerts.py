@@ -346,12 +346,47 @@ class FetchAlertsTest(unittest.TestCase):
         # sit-2835 uses clean structured summary (no "zona"), keeping category DISRUPTION
         self.assertEqual(result[0]["url"], "https://sit-regiaodecoimbra.pt/?p=2835")
         self.assertEqual(result[0]["category"], "DISRUPTION")
+        self.assertEqual(result[0]["status"], "UPCOMING")
+        self.assertEqual(result[0]["detourId"], 75)
+        self.assertEqual(result[0]["detourSlug"], "desvio_f75")
+        self.assertEqual(result[0]["startsAt"], "2026-12-30T20:00:00Z")
+        self.assertEqual(result[0]["endsAt"], "2026-12-31T23:59:59Z")
         self.assertNotIn("zona", result[0]["summary"].lower())
         self.assertIn("Passagem de Ano 2026/2027", result[0]["summary"])
 
         # sit-2900 title itself collides with detour 64 on "2026" + line 224 -> falls back to SCHEDULE
         self.assertEqual(result[1]["url"], "https://sit-regiaodecoimbra.pt/?p=2900")
         self.assertEqual(result[1]["category"], "SCHEDULE")
+        self.assertEqual(result[1]["status"], "UPCOMING")
+        self.assertEqual(result[1]["detourId"], 90)
+        self.assertEqual(result[1]["detourSlug"], "desvio_f90")
+
+    def test_extract_upcoming_detour_metadata_serializes_schedule_blocks(self):
+        meta = {
+            "id_desvio": 75,
+            "estado": "active",
+            "data_inicio": "2026-12-30 20:00:00",
+            "data_fim": "2026-12-31 23:59:59",
+            "fim_indeterminado": 0,
+            "fim_tipo": "blocos",
+            "date_blocks_json": (
+                '[{"inicio":"2026-12-30 20:00","fim":"2026-12-30","dia_completo":false},'
+                '{"inicio":"2026-12-31 19:00","fim":"2026-12-31","dia_completo":false}]'
+            ),
+        }
+        extracted = fetch_alerts.extract_upcoming_detour_metadata(meta, "desvio_abc")
+        self.assertEqual(extracted["status"], "UPCOMING")
+        self.assertEqual(extracted["detourId"], 75)
+        self.assertEqual(extracted["detourSlug"], "desvio_abc")
+        self.assertEqual(extracted["startsAt"], "2026-12-30T20:00:00Z")
+        self.assertEqual(extracted["endsAt"], "2026-12-31T23:59:59Z")
+        self.assertEqual(
+            extracted["scheduleBlocks"],
+            [
+                {"startsAt": "2026-12-30T20:00:00Z", "endsAt": "2026-12-30T23:59:59Z"},
+                {"startsAt": "2026-12-31T19:00:00Z", "endsAt": "2026-12-31T23:59:59Z"},
+            ],
+        )
 
 
 if __name__ == "__main__":
