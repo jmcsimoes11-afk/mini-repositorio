@@ -260,6 +260,99 @@ class FetchAlertsTest(unittest.TestCase):
             "https://sit-regiaodecoimbra.pt/avisos/desvio/2026/desvio-l267-antigo/",
         )
 
+    def test_promote_upcoming_sit_detours_avoids_android_false_token_dedup(self):
+        now = dt.datetime(2026, 12, 30, 16, 0, tzinfo=dt.timezone.utc)
+        alerts = [
+            {
+                "id": "sit-2835",
+                "operator": "SIT",
+                "category": "DISRUPTION",
+                "title": "DESVIO: 30 e 31/Dezembro – Mosteiro Santa Clara (Coimbra)",
+                "summary": "As linhas 201 têm o seu percurso afetado na zona do Mosteiro Santa Clara.",
+                "url": "https://sit-regiaodecoimbra.pt/avisos/desvio/2026/desvio-mosteiro/",
+                "publishedAt": "2026-12-30T15:02:59Z",
+                "affectedLines": ["201"],
+                "active": True,
+            },
+            {
+                "id": "sit-2900",
+                "operator": "SIT",
+                "category": "DISRUPTION",
+                "title": "DESVIO L224: Dezembro/2026 – Solum",
+                "summary": "Desvio na Solum.",
+                "url": "https://sit-regiaodecoimbra.pt/avisos/desvio/2026/desvio-solum/",
+                "publishedAt": "2026-12-30T15:10:00Z",
+                "affectedLines": ["224"],
+                "active": True,
+            },
+        ]
+
+        detours_api_payload = {
+            "ok": True,
+            "desvios": [
+                {
+                    "id_desvio": 70,
+                    "estado": "active",
+                    "titulo": "DESVIO CHEGADA COIMBRA PELA CASA BRANCA: A partir de 1/Junho",
+                    "zona_afetada": "Zona da Rua do Brasil / Interface de São José",
+                    "motivo": "Intervenção na Rua do Brasil",
+                    "link_consulta": "https://sit-regiaodecoimbra.pt/avisos/desvio/2026/casa-branca/",
+                    "link_consulta_padrao": "https://desvios.itbusway.eu/p/desvio_active70",
+                    "rotas_afetadas": [{"route_id": "201"}],
+                },
+                {
+                    "id_desvio": 64,
+                    "estado": "active",
+                    "titulo": "DESVIO L224: Novembro/2026 - Cruz de Celas (Coimbra)",
+                    "zona_afetada": "Cruz de Celas",
+                    "motivo": "Condicionamento de trânsito",
+                    "link_consulta": "https://sit-regiaodecoimbra.pt/avisos/desvio/2026/cruz-de-celas/",
+                    "link_consulta_padrao": "https://desvios.itbusway.eu/p/desvio_active64",
+                    "rotas_afetadas": [{"route_id": "224"}],
+                },
+            ],
+        }
+
+        def fake_fetch_json_object(url, **_kwargs):
+            if "desvios.itbusway.eu/api" in url:
+                return detours_api_payload
+            if "/posts/2835?" in url:
+                return {"id": 2835, "content": {"rendered": '<iframe src="https://desvios.itbusway.eu/p/desvio_f75/mapa"></iframe>'}}
+            if "/posts/2900?" in url:
+                return {"id": 2900, "content": {"rendered": '<iframe src="https://desvios.itbusway.eu/p/desvio_f90/mapa"></iframe>'}}
+            raise AssertionError(f"Unexpected JSON URL: {url}")
+
+        def fake_fetch_text(url, **_kwargs):
+            if "desvio_f75" in url:
+                return (
+                    '{"meta":{"id_desvio":75,"estado":"active","data_inicio":"2026-12-30 20:00:00",'
+                    '"data_fim":"2026-12-31 23:59:59"}}'
+                    ' window.GTFS_DESVIO_VIEW_META = {"dates":"30 de dezembro de 2026 a partir das 20h00\\n'
+                    '31 de dezembro de 2026 a partir das 19h00","reason":"Passagem de Ano 2026/2027",'
+                    '"alternativeText":"Avenida de Conimbriga <-> Avenida da Guarda Inglesa"};'
+                )
+            if "desvio_f90" in url:
+                return (
+                    '{"meta":{"id_desvio":90,"estado":"active","data_inicio":"2026-12-31 10:00:00",'
+                    '"data_fim":"2026-12-31 18:00:00"}}'
+                )
+            raise AssertionError(f"Unexpected HTML URL: {url}")
+
+        with patch.object(fetch_alerts, "fetch_json_object", side_effect=fake_fetch_json_object), patch.object(
+            fetch_alerts, "fetch_text", side_effect=fake_fetch_text
+        ):
+            result = fetch_alerts.promote_upcoming_sit_detours(alerts, now)
+
+        # sit-2835 uses clean structured summary (no "zona"), keeping category DISRUPTION
+        self.assertEqual(result[0]["url"], "https://sit-regiaodecoimbra.pt/?p=2835")
+        self.assertEqual(result[0]["category"], "DISRUPTION")
+        self.assertNotIn("zona", result[0]["summary"].lower())
+        self.assertIn("Passagem de Ano 2026/2027", result[0]["summary"])
+
+        # sit-2900 title itself collides with detour 64 on "2026" + line 224 -> falls back to SCHEDULE
+        self.assertEqual(result[1]["url"], "https://sit-regiaodecoimbra.pt/?p=2900")
+        self.assertEqual(result[1]["category"], "SCHEDULE")
+
 
 if __name__ == "__main__":
     unittest.main()

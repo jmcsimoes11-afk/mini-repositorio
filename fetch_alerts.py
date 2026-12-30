@@ -42,7 +42,19 @@ _PUBLIC_DETOUR_SLUG_RE = re.compile(
     r"https://desvios\.itbusway\.eu/p/(desvio_[A-Za-z0-9_-]+)"
 )
 _DATE_PAYLOAD_RE = re.compile(r"window\.GTFS_DESVIO_DATE_PAYLOAD\s*=\s*\{")
+_VIEW_META_RE = re.compile(r"window\.GTFS_DESVIO_VIEW_META\s*=\s*\{")
 _SNAPSHOT_META_RE = re.compile(r'"meta"\s*:\s*\{')
+
+# Mirrors Android SitDetoursParser.STOP_WORDS and token splitting so promoted upcoming
+# detours never falsely collide with unrelated active detours sharing a line.
+_ANDROID_DETOUR_STOP_WORDS = frozenset({
+    "desvio", "desvios", "partir", "coimbra", "sit", "linha", "linhas", "paragem", "paragens",
+    "alteracao", "alteracoes", "alteração", "alterações", "percurso", "percursos", "aviso", "avisos",
+    "trabalhos", "obras", "novembro", "outubro", "dezembro", "janeiro", "fevereiro", "março",
+    "abril", "maio", "junho", "julho", "agosto", "setembro",
+})
+_ANDROID_TOKEN_SPLIT_RE = re.compile(r"[^\w]+")
+_ANDROID_ROUTE_CODE_RE = re.compile(r"^L?\d{1,3}[A-Z]{0,2}$", re.IGNORECASE)
 
 SOURCES = (
     (
@@ -298,6 +310,11 @@ def parse_public_detour_metadata(html_text: str) -> dict | None:
     if payload_match:
         date_payload = _decode_json_object_at(html_text, payload_match.end() - 1)
 
+    view_meta: dict | None = None
+    view_match = _VIEW_META_RE.search(html_text)
+    if view_match:
+        view_meta = _decode_json_object_at(html_text, view_match.end() - 1)
+
     if meta is None and date_payload is None:
         return None
 
@@ -316,7 +333,53 @@ def parse_public_detour_metadata(html_text: str) -> dict | None:
         ):
             if merged.get(key) in (None, "") and key in date_payload:
                 merged[key] = date_payload[key]
+    if view_meta:
+        merged["_view_meta"] = view_meta
     return merged
+
+
+def _android_significant_tokens(text: str | None) -> set[str]:
+    if not text:
+        return set()
+    tokens: set[str] = set()
+    for part in _ANDROID_TOKEN_SPLIT_RE.split(text.lower()):
+        if len(part) >= 4 and part not in _ANDROID_DETOUR_STOP_WORDS and not _ANDROID_ROUTE_CODE_RE.match(part):
+            tokens.add(part)
+    return tokens
+
+
+def build_upcoming_detour_summary(meta: dict | None, fallback_summary: str) -> str:
+    if not isinstance(meta, dict):
+        return fallback_summary
+    view_meta = meta.get("_view_meta") if isinstance(meta.get("_view_meta"), dict) else {}
+    dates_raw = str(view_meta.get("dates") or "").strip()
+    dates_clean = " · ".join(line.strip() for line in dates_raw.splitlines() if line.strip())
+    reason = str(view_meta.get("reason") or meta.get("motivo_desvio") or "").strip()
+    alt_route = str(
+        view_meta.get("alternativeText") or meta.get("percurso_alternativo_text") or ""
+    ).strip()
+    parts = [p for p in (dates_clean, reason, alt_route) if p]
+    if not parts:
+        return fallback_summary
+    return truncate_summary(" · ".join(parts))
+
+
+def _collides_with_active_detour(
+    title: str,
+    summary: str,
+    affected_lines: Iterable[str],
+    active_detour_signatures: list[tuple[set[str], set[str]]],
+) -> bool:
+    news_lines = {str(line).strip().upper() for line in affected_lines if str(line).strip()}
+    if not news_lines:
+        return False
+    news_tokens = _android_significant_tokens(title) | _android_significant_tokens(summary)
+    if not news_tokens:
+        return False
+    for detour_lines, detour_tokens in active_detour_signatures:
+        if (news_lines & detour_lines) and (news_tokens & detour_tokens):
+            return True
+    return False
 
 
 def is_upcoming_detour(meta: dict | None, now: dt.datetime) -> bool:
@@ -463,7 +526,7 @@ def fetch_json_object(
 
 def fetch_active_sit_detours_index(
     api_url: str = SIT_DETOURS_API_URL,
-) -> tuple[set[str], set[str]] | None:
+) -> tuple[set[str], set[str], list[tuple[set[str], set[str]]]] | None:
     try:
         data = fetch_json_object(api_url, timeout=15, retries=2, max_bytes=MAX_DETOURS_API_BYTES)
     except Exception as exc:
@@ -473,6 +536,7 @@ def fetch_active_sit_detours_index(
         return None
     active_urls: set[str] = set()
     active_slugs: set[str] = set()
+    active_signatures: list[tuple[set[str], set[str]]] = []
     for detour in data["desvios"]:
         if not isinstance(detour, dict):
             continue
@@ -490,7 +554,22 @@ def fetch_active_sit_detours_index(
                 slug = extract_public_detour_slug(raw_link)
                 if slug:
                     active_slugs.add(slug)
-    return active_urls, active_slugs
+        routes = detour.get("rotas_afetadas")
+        detour_lines: set[str] = set()
+        if isinstance(routes, list):
+            for route in routes:
+                if isinstance(route, dict):
+                    rid = str(route.get("route_id") or "").strip().upper()
+                    if rid:
+                        detour_lines.add(rid)
+        detour_tokens = (
+            _android_significant_tokens(str(detour.get("titulo") or ""))
+            | _android_significant_tokens(str(detour.get("zona_afetada") or ""))
+            | _android_significant_tokens(str(detour.get("motivo") or ""))
+        )
+        if detour_lines and detour_tokens:
+            active_signatures.append((detour_lines, detour_tokens))
+    return active_urls, active_slugs, active_signatures
 
 
 def _extract_sit_post_id(alert_id: str) -> int | None:
@@ -519,7 +598,7 @@ def promote_upcoming_sit_detours(
     active_index = fetch_active_sit_detours_index(detours_api_url)
     if active_index is None:
         return alerts
-    active_urls, active_slugs = active_index
+    active_urls, active_slugs, active_signatures = active_index
 
     checked = 0
     for alert in alerts:
@@ -573,6 +652,21 @@ def promote_upcoming_sit_detours(
             shortlink = validate_official_url(SIT_SHORTLINK_URL_TEMPLATE.format(post_id=post_id))
             if shortlink:
                 alert["url"] = shortlink
+                structured_summary = build_upcoming_detour_summary(
+                    meta,
+                    str(alert.get("summary") or ""),
+                )
+                alert["summary"] = structured_summary
+                if _collides_with_active_detour(
+                    str(alert.get("title") or ""),
+                    structured_summary,
+                    alert.get("affectedLines") or (),
+                    active_signatures,
+                ):
+                    # Installed Android versions deduplicate DISRUPTION notices on any shared
+                    # line + single token (e.g. "2026" or "zona"). Falling back to SCHEDULE
+                    # prevents false suppression by an unrelated active detour.
+                    alert["category"] = "SCHEDULE"
                 print(
                     f"[info] Promoted upcoming SIT detour sit-{post_id} ({slug}) via shortlink",
                     file=sys.stderr,
